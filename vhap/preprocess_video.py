@@ -11,6 +11,19 @@ from BackgroundMattingV2.model import MattingRefine
 from BackgroundMattingV2.asset import get_weights_path
 
 
+def _probe_expected_frames(video_path: Path, target_fps: int) -> int:
+    probe = ffmpeg.probe(str(video_path))
+    video_fps = int(probe['streams'][0]['r_frame_rate'].split('/')[0])
+    if video_fps == 0:
+        video_fps = int(probe['streams'][0]['avg_frame_rate'].split('/')[0])
+        if video_fps == 0:
+            video_fps = int(probe['streams'][0]['nb_frames']) / float(probe['streams'][0]['duration'])
+            if video_fps == 0:
+                raise ValueError('Cannot get valid video fps')
+    num_frames = int(probe['streams'][0]['nb_frames'])
+    return round(num_frames * target_fps / int(video_fps))
+
+
 def video2frames(video_path: Path, image_dir: Path, keep_video_name: bool=False, target_fps: int=30, n_downsample: int=1):
     print(f'Converting video {video_path} to frames with downsample scale {n_downsample}')
     if not image_dir.exists():
@@ -95,6 +108,15 @@ def background_matting_v2(
         model_refine_threshold: float=0.01,
         model_refine_kernel_size: int=3,
     ):
+    resolved_bg = (image_dir / background_folder).resolve()
+    bg_images = list(resolved_bg.glob('*.jpg')) if resolved_bg.exists() else []
+    if not bg_images:
+        raise FileNotFoundError(
+            f"background_matting_v2 requires background images at '{resolved_bg}' "
+            f"(resolved from image_dir='{image_dir}', background_folder='{background_folder}'). "
+            "Download the BACKGROUND sequence for this subject, or use --matting_method robust_video_matting."
+        )
+
     model = MattingRefine(
         model_backbone,
         model_backbone_scale,
@@ -176,12 +198,33 @@ def main(
     assert len(videos) > 0, f'No video files found in {input}'
 
     # extract frames
-    for i, video_path in enumerate(videos):
-        print(f'\n[{i}/{len(videos)}] Processing video file: {video_path}')
+    multiview = len(videos) > 1
+    all_scales = [1] + downsample_scales
 
-        for n_downsample in [1] + downsample_scales:
-            image_dir_ = image_dir if n_downsample == 1 else Path(str(image_dir) + f'_{n_downsample}')
-            video2frames(video_path, image_dir_, keep_video_name=len(videos) > 1, target_fps=target_fps, n_downsample=n_downsample)
+    def _out_dir(n):
+        return image_dir if n == 1 else Path(str(image_dir) + f'_{n}')
+
+    def _glob_pat(cam_stem):
+        return f'{cam_stem}_*.jpg' if multiview else '*.jpg'
+
+    def _scale_complete(video_path, n, expected):
+        d = _out_dir(n)
+        return d.exists() and len(list(d.glob(_glob_pat(video_path.stem)))) >= expected
+
+    expected = {v: _probe_expected_frames(v, target_fps) for v in videos}
+
+    if all(_scale_complete(v, n, expected[v]) for v in videos for n in all_scales):
+        print('[skip] all frames already extracted')
+    else:
+        for i, video_path in enumerate(videos):
+            exp = expected[video_path]
+            scales_needed = [n for n in all_scales if not _scale_complete(video_path, n, exp)]
+            if not scales_needed:
+                print(f'[{i}/{len(videos)}] [skip] {video_path.stem} (all scales complete)')
+                continue
+            print(f'\n[{i}/{len(videos)}] Processing video file: {video_path}')
+            for n in scales_needed:
+                video2frames(video_path, _out_dir(n), keep_video_name=multiview, target_fps=target_fps, n_downsample=n)
         
     # foreground matting
     if matting_method == 'robust_video_matting':

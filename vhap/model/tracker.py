@@ -25,7 +25,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 import numpy as np
 from matplotlib import cm
-from typing import Literal
+from typing import Literal, Tuple
+from pathlib import Path
 from functools import partial
 import tyro
 import yaml
@@ -1218,6 +1219,27 @@ class FlameTracker:
         np.savez(self.out_dir / f'{fname}.npz', **export_dict)
 
 
+    @staticmethod
+    def _find_latest_checkpoint(output_folder: Path) -> Tuple[Optional[Path], Optional[Path], int]:
+        """Scan output_folder for the most recent run dir that has a saved checkpoint.
+
+        Returns (run_dir, ckpt_path, epoch) or (None, None, -1) if nothing found.
+        Epoch 0 means sequential tracking completed; epoch N>0 means N global epochs done.
+        """
+        if not output_folder.exists():
+            return None, None, -1
+        run_dirs = sorted(output_folder.glob("????-??-??_??-??-??"))
+        for run_dir in reversed(run_dirs):
+            ckpts = list(run_dir.glob("tracked_flame_params_*.npz"))
+            if not ckpts:
+                continue
+            def _epoch(p: Path) -> int:
+                return int(p.stem.rsplit("_", 1)[-1])
+            latest = max(ckpts, key=_epoch)
+            return run_dir, latest, _epoch(latest)
+        return None, None, -1
+
+
 class GlobalTracker(FlameTracker):
     def __init__(self, cfg: BaseTrackingConfig):
         super().__init__(cfg)
@@ -1226,14 +1248,31 @@ class GlobalTracker(FlameTracker):
 
         self.detect_landmarks(cfg)
 
-        # logging
-        out_dir = cfg.exp.output_folder / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        out_dir.mkdir(parents=True)
+        # Detect resume checkpoint before creating the output dir
+        self._resume_skip_sequential = False
+        self._resume_global_start_epoch = 0
+        resume_ckpt_path: Optional[Path] = None
+
+        if cfg.exp.resume and cfg.model.flame_params_path is None:
+            run_dir, ckpt_path, ckpt_epoch = GlobalTracker._find_latest_checkpoint(
+                cfg.exp.output_folder
+            )
+            if ckpt_path is not None:
+                resume_ckpt_path = ckpt_path
+                self._resume_skip_sequential = True
+                self._resume_global_start_epoch = max(0, ckpt_epoch)
+                out_dir = run_dir  # reuse existing run dir
+            else:
+                out_dir = cfg.exp.output_folder / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                out_dir.mkdir(parents=True)
+        else:
+            out_dir = cfg.exp.output_folder / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            out_dir.mkdir(parents=True)
 
         self.timestep = self.cfg.begin_timestep
         self.out_dir = out_dir
         self.tb_writer = SummaryWriter(self.out_dir)
-        
+
         self.log_interval_scalar = self.cfg.log.interval_scalar
         self.log_interval_media = self.cfg.log.interval_media
 
@@ -1259,6 +1298,12 @@ class GlobalTracker(FlameTracker):
 
         if self.cfg.model.flame_params_path is not None:
             self.load_from_tracked_flame_params(self.cfg.model.flame_params_path)
+        elif resume_ckpt_path is not None:
+            self.logger.info(
+                f"[resume] Resuming from checkpoint: {resume_ckpt_path} "
+                f"(epoch {self._resume_global_start_epoch})"
+            )
+            self.load_from_tracked_flame_params(resume_ckpt_path)
 
     def detect_landmarks(self, cfg):
         cfg_data = deepcopy(cfg.data)
@@ -1346,54 +1391,67 @@ class GlobalTracker(FlameTracker):
         :return:
         """
         self.global_step = 0
-        
-        # sequential optimization of timesteps
-        self.logger.info(f"Start sequential tracking FLAME in {self.n_timesteps} frames")
-        dataloader = DataLoader(
-            self.dataset, 
-            batch_size=self.cfg.batch_size if not self.dataset.batchify_all_views else None, 
-            shuffle=False, 
-            num_workers=4
-        )
-        for sample in dataloader:
-            if sample["timestep_index"][0].item() == 0:
-                self.optimize_stage('lmk_init_rigid', sample)
-                self.optimize_stage('lmk_init_all', sample)
-                if self.cfg.exp.photometric:
-                    self.optimize_stage('rgb_init_texture', sample)
-                    self.optimize_stage('rgb_init_all', sample)
-                    if self.cfg.model.use_static_offset:
-                        self.optimize_stage('rgb_init_offset', sample)
 
-            if self.cfg.exp.photometric:
-                self.optimize_stage('rgb_sequential_tracking', sample)
-            else:
-                self.optimize_stage('lmk_sequential_tracking', sample)
-            self.initialize_next_timtestep(sample["timestep_index"])
-        
-        self.evaluate(make_visualization=True, epoch=0)
+        if self._resume_skip_sequential:
+            self.logger.info("[resume] Skipping sequential tracking (checkpoint already exists)")
+        else:
+            # sequential optimization of timesteps
+            self.logger.info(f"Start sequential tracking FLAME in {self.n_timesteps} frames")
+            dataloader = DataLoader(
+                self.dataset,
+                batch_size=self.cfg.batch_size if not self.dataset.batchify_all_views else None,
+                shuffle=False,
+                num_workers=4
+            )
+            for sample in dataloader:
+                if sample["timestep_index"][0].item() == 0:
+                    self.optimize_stage('lmk_init_rigid', sample)
+                    self.optimize_stage('lmk_init_all', sample)
+                    if self.cfg.exp.photometric:
+                        self.optimize_stage('rgb_init_texture', sample)
+                        self.optimize_stage('rgb_init_all', sample)
+                        if self.cfg.model.use_static_offset:
+                            self.optimize_stage('rgb_init_offset', sample)
+
+                if self.cfg.exp.photometric:
+                    self.optimize_stage('rgb_sequential_tracking', sample)
+                else:
+                    self.optimize_stage('lmk_sequential_tracking', sample)
+                self.initialize_next_timtestep(sample["timestep_index"])
+
+            # Always save after sequential tracking so a future resume can skip it
+            self.save_result(epoch=0)
+            if self.cfg.exp.run_eval:
+                self.evaluate(make_visualization=self.cfg.exp.log_media, epoch=0)
 
         self.logger.info(f"Start global optimization of all frames")
         # global optimization with random sampling
         dataloader = DataLoader(
-            self.dataset, 
-            batch_size=self.cfg.batch_size if not self.dataset.batchify_all_views else None, 
-            shuffle=True, 
+            self.dataset,
+            batch_size=self.cfg.batch_size if not self.dataset.batchify_all_views else None,
+            shuffle=True,
             num_workers=4
         )
-        if self.cfg.exp.photometric:
-            self.optimize_stage(stage='rgb_global_tracking', dataloader=dataloader, lr_scale=0.1)
-        else:
-            self.optimize_stage(stage='lmk_global_tracking', dataloader=dataloader, lr_scale=0.1)
+        global_stage = 'rgb_global_tracking' if self.cfg.exp.photometric else 'lmk_global_tracking'
+        self.optimize_stage(
+            stage=global_stage, dataloader=dataloader, lr_scale=0.1,
+            start_epoch=self._resume_global_start_epoch,
+        )
 
+        # Always save a final checkpoint with the total epoch number so that
+        # _find_latest_checkpoint can detect a fully-completed run and skip it,
+        # and so the exporter never sees an unsuffixed file it cannot parse.
+        total_epochs = self.cfg.pipeline[global_stage].num_epochs
+        self.save_result(epoch=total_epochs)
         self.logger.info("All done.")
     
     def optimize_stage(
-            self, 
+            self,
             stage: Literal['lmk_init_rigid', 'lmk_init_all', 'rgb_init_texture', 'rgb_init_all', 'rgb_init_offset', 'rgb_sequential_tracking', 'rgb_global_tracking'],
             sample = None,
             dataloader = None,
             lr_scale = 1.0,
+            start_epoch: int = 0,
         ):
         params = self.get_train_parameters(stage)
         optimizer = self.configure_optimizer(params, lr_scale=lr_scale)
@@ -1406,14 +1464,18 @@ class GlobalTracker(FlameTracker):
             assert dataloader is not None
             num_epochs = self.cfg.pipeline[stage].num_epochs
             scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.9)
-            for epoch_i in range(num_epochs):
+            if start_epoch > 0:
+                self.logger.info(f"[resume] Skipping first {start_epoch} global epochs (already completed)")
+                for _ in range(start_epoch):
+                    scheduler.step()
+            for epoch_i in range(start_epoch, num_epochs):
                 self.logger.info(f"EPOCH {epoch_i+1} / {num_epochs}")
                 for step_i, sample in enumerate(dataloader):
                     self.optimize_iter(sample, optimizer, stage)
                 scheduler.step()
 
-                if (epoch_i + 1) % 10 == 0:
-                    self.evaluate(make_visualization=True, epoch=epoch_i+1)
+                if (epoch_i + 1) % 10 == 0 and self.cfg.exp.run_eval:
+                    self.evaluate(make_visualization=self.cfg.exp.log_media, epoch=epoch_i+1)
     
     def optimize_iter(self, sample, optimizer, stage):
         # compute loss and update parameters
@@ -1445,7 +1507,7 @@ class GlobalTracker(FlameTracker):
                 frame_step=self.global_step, 
             )
 
-        if (self.global_step+1) % self.log_interval_media == 0:
+        if self.cfg.exp.log_media and (self.global_step+1) % self.log_interval_media == 0:
             self.log_media(
                 verts,
                 faces,

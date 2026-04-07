@@ -218,6 +218,12 @@ class ExperimentConfig(Config):
     keyframes: Tuple[int, ...] = tuple()
     photometric: bool = True
     """enable photometric optimization, otherwise only landmark optimization"""
+    run_eval: bool = True
+    """Run evaluation (loss logging + visualization) at the end of sequential and global tracking"""
+    log_media: bool = True
+    """Save image grids and mesh files during training and evaluation. Disable to speed up tracking."""
+    resume: bool = True
+    """Automatically resume from the latest checkpoint found in output_folder, if available."""
 
 @dataclass()
 class StageConfig(Config):

@@ -50,6 +50,11 @@ class NeRFDatasetAssembler:
             raise ValueError(f"Unknown division mode: {division_mode}")
 
         self.src_folders_train = self.src_folders
+        # Edge case: fewer sequences than group_size (e.g. single-sequence run) can
+        # leave the train set empty.  Reuse the test sequences for training so that
+        # GaussianAvatars has something to train on.
+        if not self.src_folders_train:
+            self.src_folders_train = list(self.src_folders_test)
 
     def write(self):
         self.combine_dbs(self.src_folders_train, division='train')

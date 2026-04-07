@@ -163,7 +163,8 @@ class TrackedFLAMEDatasetWriter:
         print(f"Loading database from: {db_backup_path}")
         self.db = json.load(open(db_backup_path, "r"))
         
-        paths = [Path(p) for p in glob(str(src_folder / "tracked_flame_params*.npz"))]
+        paths = [Path(p) for p in glob(str(src_folder / "tracked_flame_params*.npz"))
+                 if p.split("tracked_flame_params_")[-1].rstrip(".npz").isdigit()]
         epochs = [int(p.stem.split('_')[-1]) for p in paths]
         if epoch == -1:
             index = np.argmax(epochs)
@@ -609,7 +610,8 @@ def load_config(src_folder: Path):
     return src_folder, cfg
 
 def check_epoch(src_folder: Path, epoch: int):
-    paths = [Path(p) for p in glob(str(src_folder / "tracked_flame_params*.npz"))]
+    paths = [Path(p) for p in glob(str(src_folder / "tracked_flame_params*.npz"))
+             if p.split("tracked_flame_params_")[-1].rstrip(".npz").isdigit()]
     epochs = [int(p.stem.split('_')[-1]) for p in paths]
     if epoch == -1:
         index = np.argmax(epochs)
