@@ -154,3 +154,6 @@ tmp
 output/
 export/
 /data/
+# FLAME model files (licensed, download from https://flame.is.tue.mpg.de)
+asset/flame/flame2023.pkl
+asset/flame/FLAME_masks.pkl
